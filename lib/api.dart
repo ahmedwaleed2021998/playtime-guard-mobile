@@ -1,0 +1,279 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+/// Default port of the Playtime Guard service running on the PS4.
+const int kGuardPort = 34288;
+
+/// Snapshot of `GET /api/status`. Field names mirror the C service JSON.
+class GuardStatus {
+  const GuardStatus({
+    required this.version,
+    required this.state,
+    required this.mode,
+    required this.scope,
+    required this.limitSeconds,
+    required this.remainingSeconds,
+    required this.dailyRemainingSeconds,
+    required this.usedTodaySeconds,
+    required this.defaultMinutes,
+    required this.powerAction,
+    required this.closeGame,
+    required this.gameRunning,
+    required this.gameActive,
+    required this.gameTitleId,
+    required this.parentalEnabled,
+    required this.autorunEnabled,
+    required this.lastError,
+  });
+
+  final String version;
+  final String state;
+  final String mode;
+  final String scope;
+  final int limitSeconds;
+  final int remainingSeconds;
+  final int dailyRemainingSeconds;
+  final int usedTodaySeconds;
+  final int defaultMinutes;
+  final String powerAction;
+  final bool closeGame;
+  final bool gameRunning;
+  final bool gameActive;
+  final String gameTitleId;
+  final bool parentalEnabled;
+  final bool autorunEnabled;
+  final String lastError;
+
+  factory GuardStatus.fromJson(Map<String, dynamic> json) {
+    int asInt(dynamic value, [int fallback = 0]) =>
+        value is num ? value.toInt() : fallback;
+    bool asBool(dynamic value) => value == true;
+    String asText(dynamic value, [String fallback = '']) =>
+        value is String ? value : fallback;
+
+    return GuardStatus(
+      version: asText(json['version'], '-'),
+      state: asText(json['state'], 'idle'),
+      mode: asText(json['mode'], 'in_game'),
+      scope: asText(json['scope'], 'session'),
+      limitSeconds: asInt(json['limitSeconds']),
+      remainingSeconds: asInt(json['remainingSeconds']),
+      dailyRemainingSeconds: asInt(json['dailyRemainingSeconds']),
+      usedTodaySeconds: asInt(json['usedTodaySeconds']),
+      defaultMinutes: asInt(json['defaultMinutes'], 60),
+      powerAction: asText(json['powerAction'], 'turn_off'),
+      closeGame: asBool(json['closeGame']),
+      gameRunning: asBool(json['gameRunning']),
+      gameActive: asBool(json['gameActive']),
+      gameTitleId: asText(json['gameTitleId']),
+      parentalEnabled: asBool(json['parentalEnabled']),
+      autorunEnabled: asBool(json['autorunEnabled']),
+      lastError: asText(json['lastError']),
+    );
+  }
+
+  bool get isIdle => state == 'idle';
+  bool get isArmed => state == 'armed';
+  bool get isRunning => state == 'running';
+  bool get isPaused => state == 'paused';
+  bool get isExpiring => state == 'expiring';
+
+  /// Any timer that can be paused / extended / cancelled.
+  bool get hasActiveTimer =>
+      state == 'armed' || state == 'running' || state == 'paused';
+
+  /// 0.0 .. 1.0 fraction of the original limit still remaining.
+  double get progress {
+    if (limitSeconds <= 0) return 0;
+    return (remainingSeconds / limitSeconds).clamp(0.0, 1.0).toDouble();
+  }
+
+  String get gameStatusText {
+    if (gameRunning && gameActive) {
+      final String id = gameTitleId.isEmpty ? '' : ' ($gameTitleId)';
+      return 'اللعبة تعمل الآن$id';
+    }
+    if (gameRunning) {
+      return 'اللعبة مفتوحة لكنها متوقفة على القائمة الرئيسية';
+    }
+    return 'لا توجد لعبة تعمل حالياً';
+  }
+}
+
+class GuardApiException implements Exception {
+  GuardApiException(this.message, {this.statusCode, this.isNetwork = false});
+
+  factory GuardApiException.network() {
+    return GuardApiException(
+      'تعذر الاتصال بالبلايستيشن. تأكد أن الهاتف والبلايستيشن على نفس شبكة الواي فاي، وأن خدمة Playtime Guard تعمل عليه.',
+      isNetwork: true,
+    );
+  }
+
+  final String message;
+  final int? statusCode;
+  final bool isNetwork;
+
+  @override
+  String toString() => message;
+}
+
+/// Minimal async client for the Playtime Guard HTTP API on port 34288.
+class GuardApi {
+  GuardApi(String host, {http.Client? client})
+      : host = normalizeHost(host),
+        _client = client ?? http.Client();
+
+  final String host;
+  final http.Client _client;
+
+  static const Duration _statusTimeout = Duration(seconds: 4);
+  static const Duration _actionTimeout = Duration(seconds: 7);
+
+  /// Accepts values like `192.168.1.20`, `http://192.168.1.20:34288/` or
+  /// `ps4.local` and returns a bare host name.
+  static String normalizeHost(String raw) {
+    String value = raw.trim();
+    if (value.isEmpty) return value;
+    value = value.replaceFirst(RegExp(r'^https?://', caseSensitive: false), '');
+    final int slash = value.indexOf('/');
+    if (slash >= 0) value = value.substring(0, slash);
+    if (!value.contains('::')) {
+      final int colon = value.indexOf(':');
+      if (colon > 0 && RegExp(r'^\d+$').hasMatch(value.substring(colon + 1))) {
+        value = value.substring(0, colon);
+      }
+    }
+    return value.trim();
+  }
+
+  static bool isValidHost(String host) {
+    if (host.isEmpty || host.length > 253) return false;
+    return RegExp(r'^[A-Za-z0-9.\-]+$').hasMatch(host) &&
+        !host.startsWith('.') &&
+        !host.endsWith('.') &&
+        !host.contains('..');
+  }
+
+  Uri _uri(String path) => Uri(
+        scheme: 'http',
+        host: host,
+        port: kGuardPort,
+        path: path,
+      );
+
+  Future<GuardStatus> status() async {
+    try {
+      final http.Response response =
+          await _client.get(_uri('/api/status')).timeout(_statusTimeout);
+      return _decode(response);
+    } on GuardApiException {
+      rethrow;
+    } on TimeoutException {
+      throw GuardApiException.network();
+    } catch (_) {
+      throw GuardApiException.network();
+    }
+  }
+
+  Future<GuardStatus> start({
+    required int minutes,
+    required String mode,
+    required String scope,
+  }) {
+    return _post('/api/start', {
+      'minutes': minutes,
+      'mode': mode,
+      'scope': scope,
+    });
+  }
+
+  Future<GuardStatus> extend(int minutes) =>
+      _post('/api/extend', {'minutes': minutes});
+
+  Future<GuardStatus> togglePause() => _post('/api/pause');
+
+  Future<GuardStatus> cancel() => _post('/api/cancel');
+
+  Future<GuardStatus> testNotify() => _post('/api/test-notify');
+
+  Future<GuardStatus> _post(String path, [Map<String, dynamic>? body]) async {
+    try {
+      final http.Response response = await _client
+          .post(
+            _uri(path),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode(body ?? const <String, dynamic>{}),
+          )
+          .timeout(_actionTimeout);
+      return _decode(response);
+    } on GuardApiException {
+      rethrow;
+    } on TimeoutException {
+      throw GuardApiException.network();
+    } catch (_) {
+      throw GuardApiException.network();
+    }
+  }
+
+  GuardStatus _decode(http.Response response) {
+    Map<String, dynamic>? data;
+    try {
+      final dynamic decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is Map<String, dynamic>) data = decoded;
+    } catch (_) {
+      data = null;
+    }
+
+    if (response.statusCode >= 200 &&
+        response.statusCode < 300 &&
+        data != null) {
+      return GuardStatus.fromJson(data);
+    }
+
+    final String? serverError =
+        data != null && data['error'] is String ? data['error'] as String : null;
+    throw GuardApiException(
+      translateServerError(serverError, response.statusCode),
+      statusCode: response.statusCode,
+    );
+  }
+
+  void dispose() {
+    _client.close();
+  }
+}
+
+/// Maps English error strings from the C service to friendly Arabic text.
+String translateServerError(String? serverError, int statusCode) {
+  switch (serverError) {
+    case 'No active timer to extend.':
+      return 'لا يوجد مؤقت نشط لإضافة وقت.';
+    case 'No active timer to pause or resume.':
+      return 'لا يوجد مؤقت نشط لإيقافه أو استئنافه.';
+    case 'Shutdown is already in progress.':
+      return 'جاري إنهاء الوقت بالفعل على البلايستيشن.';
+    case 'Incorrect Parental PIN.':
+    case 'Parental PIN required.':
+      return 'الرقم السري للمراقبة الأبوية مفعّل على PS4، وهذا التطبيق لا يدعم إدخاله بعد.';
+    case 'Limit must be between 1 and 720 minutes.':
+      return 'المدة يجب أن تكون بين دقيقة و720 دقيقة (12 ساعة).';
+    case 'Extension must be between 1 and 240 minutes.':
+      return 'التمديد يجب أن يكون بين دقيقة و240 دقيقة.';
+    case 'Failed to send PS4 notification.':
+    case 'Notification service unavailable.':
+      return 'تعذر إرسال الإشعار من البلايستيشن.';
+    case 'Endpoint not found.':
+      return 'الخدمة على PS4 لا تدعم هذا الأمر.';
+    case null:
+      break;
+    default:
+      return 'تعذر تنفيذ الطلب: $serverError';
+  }
+  if (statusCode == 404) {
+    return 'تأكد أن خدمة Playtime Guard تعمل على البلايستيشن وأن العنوان صحيح.';
+  }
+  return 'تعذر تنفيذ الطلب (رمز $statusCode).';
+}

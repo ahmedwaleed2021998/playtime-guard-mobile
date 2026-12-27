@@ -1,0 +1,100 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "lib/**"
+      - "assets/**"
+      - "pubspec.yaml"
+      - "analysis_options.yaml"
+      - "tool/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Scaffold Android platform folder
+        working-directory: ${{ runner.temp }}
+        run: |
+          flutter create --platforms=android --org com.playtimeguard --project-name playtime_guard_mobile pg_scaffold
+          cp -R pg_scaffold/android "$GITHUB_WORKSPACE/android"
+          cp pg_scaffold/.metadata "$GITHUB_WORKSPACE/.metadata"
+
+      - name: Prepare Android manifest, icons and splash
+        run: python3 tool/prepare_android.py
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze code
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk dist/PlaytimeGuard-Mobile-v1.0.0.apk
+          ls -lh dist
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PlaytimeGuard-APK
+          path: dist/PlaytimeGuard-Mobile-v1.0.0.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Playtime Guard Mobile v1.0.0
+          body: |
+            ## 📱 Playtime Guard Mobile v1.0.0
+
+            تطبيق أندرويد أنيق بألوان دافئة للتحكم عن بُعد في خدمة **Playtime Guard** على PS4.
+
+            ### ✨ المميزات
+            - عرض الوقت المتبقي بعدّاد تنازلي حي مع حلقة تقدّم.
+            - بدء مؤقت سريع: 30 دقيقة، ساعة، ساعتان، 3 ساعات.
+            - مدة مخصصة (1 – 720 دقيقة) مع اختيار طريقة العدّ (أثناء اللعب / من الآن) ونوع المؤقت (جلسة / حصة يومية).
+            - تمديد الوقت (+15 / +30 / +60 دقيقة)، إيقاف مؤقت / استئناف، إلغاء المؤقت.
+            - إرسال إشعار تجريبي إلى البلايستيشن.
+            - متابعة حالة اللعبة ووقت اللعب المستخدم اليوم.
+            - واجهة عربية كاملة (RTL) بخط Tajawal وألوان شمسية دافئة.
+
+            ### 📥 التثبيت
+            1. حمّل ملف `PlaytimeGuard-Mobile-v1.0.0.apk` من الأسفل.
+            2. على الهاتف اسمح بتثبيت التطبيقات من مصادر غير معروفة إذا طُلِب منك ذلك.
+            3. ثبّت التطبيق، ثم أدخل عنوان IP البلايستيشن (مثل `192.168.1.15`) واضغط «اتصال».
+
+            > يتصل التطبيق مباشرة بخدمة Playtime Guard على المنفذ `34288` عبر شبكتك المحلية. تأكد من وجود نسخة PS4 معدّلة تستمع على `INADDR_ANY` (راجع مستودع PS4).
+          files: dist/PlaytimeGuard-Mobile-v1.0.0.apk
+          fail_on_unmatched_files: true

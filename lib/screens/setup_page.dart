@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 
 import '../api.dart';
 import '../devices.dart';
+import '../discovery.dart';
 import '../storage.dart';
 import '../theme.dart';
+import '../widgets/device_sheets.dart';
 
 /// First-run screen: lets the user enter and verify the PS4 address.
 class SetupPage extends StatefulWidget {
@@ -23,6 +25,7 @@ class _SetupPageState extends State<SetupPage> {
   String _error = '';
   String? _lastTriedHost;
   String? _connectingHost;
+  List<GuardDevice> _devices = List<GuardDevice>.of(kDefaultDevices);
 
   @override
   void initState() {
@@ -31,11 +34,30 @@ class _SetupPageState extends State<SetupPage> {
   }
 
   Future<void> _prefill() async {
-    final String? saved = await loadSavedHost();
-    if (!mounted || saved == null) return;
-    if (_ipController.text.isEmpty) {
+    String? saved;
+    List<GuardDevice> devices = List<GuardDevice>.of(kDefaultDevices);
+    try {
+      saved = await loadSavedHost();
+      devices = await loadDevices();
+    } catch (_) {
+      // Keep the built-in devices when storage is unavailable.
+    }
+    if (!mounted) return;
+    setState(() => _devices = devices);
+    if (saved != null && _ipController.text.isEmpty) {
       _ipController.text = saved;
     }
+  }
+
+  Future<void> _scan() async {
+    if (_connecting) return;
+    FocusScope.of(context).unfocus();
+    final DiscoveredDevice? found = await showDeviceScanSheet(
+      context,
+      devices: _devices,
+    );
+    if (found == null || !mounted) return;
+    await _connect(hostOverride: found.host);
   }
 
   @override
@@ -73,6 +95,7 @@ class _SetupPageState extends State<SetupPage> {
       final GuardStatus status = await api.status();
       try {
         await saveHost(host);
+        await ensureDeviceSaved(host);
       } catch (_) {
         // Proceed even if persisting the address fails.
       }
@@ -106,6 +129,7 @@ class _SetupPageState extends State<SetupPage> {
     if (!GuardApi.isValidHost(host)) return;
     try {
       await saveHost(host);
+      await ensureDeviceSaved(host);
     } catch (_) {
       // Ignore storage errors; the home screen can still retry the host.
     }
@@ -267,13 +291,12 @@ class _SetupPageState extends State<SetupPage> {
             ),
           ),
           const SizedBox(height: 10),
-          Row(
-            children: [
-              for (int i = 0; i < kPresetDevices.length; i++) ...[
-                if (i > 0) const SizedBox(width: 10),
-                Expanded(child: _buildPresetTile(kPresetDevices[i])),
-              ],
-            ],
+          _buildSavedDevices(),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: _connecting ? null : _scan,
+            icon: const Icon(Icons.wifi_finding_rounded),
+            label: const Text('بحث عن أجهزة على الشبكة'),
           ),
           const SizedBox(height: 18),
           const Row(
@@ -384,6 +407,26 @@ class _SetupPageState extends State<SetupPage> {
           ],
         ],
       ),
+    );
+  }
+
+  Widget _buildSavedDevices() {
+    final List<GuardDevice> devices =
+        _devices.isEmpty ? kDefaultDevices : _devices;
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final int columns = devices.length == 1 ? 1 : 2;
+        final double width =
+            (constraints.maxWidth - 10 * (columns - 1)) / columns;
+        return Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            for (final GuardDevice device in devices)
+              SizedBox(width: width, child: _buildPresetTile(device)),
+          ],
+        );
+      },
     );
   }
 

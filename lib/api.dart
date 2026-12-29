@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
@@ -305,6 +306,56 @@ class GuardApi {
       translateServerError(serverError, response.statusCode),
       statusCode: response.statusCode,
     );
+  }
+
+  /// Quick reachability check used when scanning the local network.
+  ///
+  /// Returns the device status when [host] answers `GET /api/status` with a
+  /// Playtime Guard payload, or null for anything else (closed port, timeout,
+  /// another web server, malformed JSON...). Never throws and never retries,
+  /// so a scan of a whole subnet finishes quickly.
+  static Future<GuardStatus?> probe(
+    String host, {
+    Duration timeout = const Duration(milliseconds: 800),
+  }) async {
+    if (!isValidHost(host)) return null;
+    final HttpClient client = HttpClient()
+      ..connectionTimeout = timeout
+      ..idleTimeout = const Duration(seconds: 1);
+    try {
+      final HttpClientRequest request = await client
+          .getUrl(Uri(
+            scheme: 'http',
+            host: host,
+            port: kGuardPort,
+            path: '/api/status',
+          ))
+          .timeout(timeout);
+      request.headers.set(HttpHeaders.connectionHeader, 'close');
+      final HttpClientResponse response =
+          await request.close().timeout(timeout);
+      if (response.statusCode != HttpStatus.ok) return null;
+      final List<int> bytes = await response
+          .fold<List<int>>(
+            <int>[],
+            (List<int> acc, List<int> chunk) => acc..addAll(chunk),
+          )
+          .timeout(timeout);
+      final dynamic decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is! Map<String, dynamic>) return null;
+      // Require the core fields of the Playtime Guard status payload so a
+      // random service on the same port is not mistaken for a PS4.
+      if (decoded['version'] is! String ||
+          decoded['state'] is! String ||
+          decoded['remainingSeconds'] is! num) {
+        return null;
+      }
+      return GuardStatus.fromJson(decoded);
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   /// Kept for callers that dispose an API instance. Each request already

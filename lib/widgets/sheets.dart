@@ -6,6 +6,8 @@ import '../devices.dart';
 import '../format.dart';
 import '../pricing.dart';
 import '../theme.dart';
+import '../version.dart';
+import 'device_sheets.dart';
 
 /// Result returned by the custom-duration bottom sheet.
 class CustomTimerRequest {
@@ -312,17 +314,23 @@ class _CustomTimerSheetState extends State<CustomTimerSheet> {
 
 /// Values returned by the settings sheet.
 class SettingsResult {
-  const SettingsResult({required this.host, required this.pin});
+  const SettingsResult({
+    required this.host,
+    required this.pin,
+    required this.devices,
+  });
 
   final String host;
   final String pin;
+  final List<GuardDevice> devices;
 }
 
-/// Bottom sheet showing the current server address / parental PIN and letting
-/// the user edit them.
+/// Bottom sheet showing the saved devices, the current server address and the
+/// parental PIN, and letting the user edit them.
 class SettingsSheet extends StatefulWidget {
   const SettingsSheet({
     super.key,
+    required this.devices,
     required this.currentHost,
     required this.currentPin,
     required this.connected,
@@ -330,6 +338,7 @@ class SettingsSheet extends StatefulWidget {
     this.parentalEnabled = false,
   });
 
+  final List<GuardDevice> devices;
   final String currentHost;
   final String currentPin;
   final bool connected;
@@ -341,6 +350,8 @@ class SettingsSheet extends StatefulWidget {
 }
 
 class _SettingsSheetState extends State<SettingsSheet> {
+  late List<GuardDevice> _devices;
+  late String _selectedId;
   late final TextEditingController _controller;
   late final TextEditingController _pinController;
   String? _error;
@@ -349,7 +360,21 @@ class _SettingsSheetState extends State<SettingsSheet> {
   @override
   void initState() {
     super.initState();
-    _controller = TextEditingController(text: widget.currentHost);
+    final String current = GuardApi.normalizeHost(widget.currentHost);
+    _devices = List<GuardDevice>.of(widget.devices);
+    int index = _devices.indexWhere((GuardDevice d) => d.host == current);
+    if (index < 0) {
+      // The connected host isn't in the saved list yet: keep it as a device
+      // so saving never loses the working address.
+      _devices.add(GuardDevice(
+        id: newDeviceId(_devices),
+        label: nextDeviceLabel(_devices),
+        host: current,
+      ));
+      index = _devices.length - 1;
+    }
+    _selectedId = _devices[index].id;
+    _controller = TextEditingController(text: _devices[index].host);
     _pinController = TextEditingController(text: widget.currentPin);
   }
 
@@ -358,6 +383,12 @@ class _SettingsSheetState extends State<SettingsSheet> {
     _controller.dispose();
     _pinController.dispose();
     super.dispose();
+  }
+
+  int get _selectedIndex {
+    final int index =
+        _devices.indexWhere((GuardDevice d) => d.id == _selectedId);
+    return index < 0 ? 0 : index;
   }
 
   String? _validate(String host, String pin) {
@@ -378,69 +409,157 @@ class _SettingsSheetState extends State<SettingsSheet> {
     final String host = GuardApi.normalizeHost(_controller.text);
     final String pin = _pinController.text.trim();
     if (_validate(host, pin) != null) return;
-    Navigator.of(context).pop(SettingsResult(host: host, pin: pin));
+
+    final List<GuardDevice> devices = List<GuardDevice>.of(_devices);
+    final int existingIndex =
+        devices.indexWhere((GuardDevice d) => d.host == host);
+    if (existingIndex < 0) {
+      // A new address typed for the selected device: update that device.
+      final int selectedIndex =
+          devices.indexWhere((GuardDevice d) => d.id == _selectedId);
+      if (selectedIndex >= 0) {
+        devices[selectedIndex] = devices[selectedIndex].copyWith(host: host);
+      } else {
+        devices.add(GuardDevice(
+          id: newDeviceId(devices),
+          label: nextDeviceLabel(devices),
+          host: host,
+        ));
+      }
+    }
+    Navigator.of(context).pop(
+      SettingsResult(host: host, pin: pin, devices: devices),
+    );
   }
 
   void _selectDevice(GuardDevice device) {
-    final String pin = _pinController.text.trim();
-    if (_validate(device.host, pin) != null) return;
-    Navigator.of(context).pop(SettingsResult(host: device.host, pin: pin));
+    setState(() {
+      _selectedId = device.id;
+      _controller.text = device.host;
+      _error = null;
+    });
   }
 
-  Widget _deviceButton(GuardDevice device) {
-    final bool current = device.host == widget.currentHost;
+  void _applyManagerResult(List<GuardDevice> devices, String host) {
+    if (!mounted || devices.isEmpty) return;
+    final String normalized = GuardApi.normalizeHost(host);
+    int index = devices.indexWhere((GuardDevice d) => d.host == normalized);
+    if (index < 0) index = 0;
+    setState(() {
+      _devices = List<GuardDevice>.of(devices);
+      _selectedId = devices[index].id;
+      _controller.text = devices[index].host;
+      _error = null;
+    });
+  }
+
+  Future<void> _openManager() async {
+    FocusScope.of(context).unfocus();
+    await showDeviceManagerSheet(
+      context,
+      devices: _devices,
+      currentHost: _devices[_selectedIndex].host,
+      onChanged: _applyManagerResult,
+    );
+  }
+
+  Widget _deviceChip(GuardDevice device) {
+    final bool selected = device.id == _selectedId;
     return Material(
       color: Colors.transparent,
       borderRadius: BorderRadius.circular(16),
       clipBehavior: Clip.antiAlias,
       child: Ink(
         decoration: BoxDecoration(
-          color: current ? const Color(0xFFFFE7CF) : const Color(0xFFFFF6EC),
+          color: selected ? const Color(0xFFFFE7CF) : const Color(0xFFFFF6EC),
           borderRadius: BorderRadius.circular(16),
           border: Border.all(
-            color: current ? AppColors.terracotta : AppColors.border,
-            width: 1.2,
+            color: selected ? AppColors.terracotta : AppColors.border,
+            width: selected ? 1.5 : 1.2,
           ),
         ),
         child: InkWell(
           onTap: () => _selectDevice(device),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-            child: Column(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                Icon(
+                  Icons.videogame_asset_rounded,
+                  size: 15,
+                  color: selected ? AppColors.terracottaDark : AppColors.cocoa,
+                ),
+                const SizedBox(width: 6),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(
-                      Icons.videogame_asset_rounded,
-                      size: 16,
-                      color: current
-                          ? AppColors.terracottaDark
-                          : AppColors.cocoa,
+                    Text(
+                      device.label,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.espresso,
+                        height: 1.2,
+                      ),
                     ),
-                    const SizedBox(width: 5),
-                    Flexible(
-                      child: Text(
-                        device.label,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w800,
-                          color: AppColors.espresso,
-                        ),
+                    Text(
+                      device.host,
+                      textDirection: TextDirection.ltr,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.terracottaDark,
+                        height: 1.35,
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 3),
+                if (selected) ...[
+                  const SizedBox(width: 6),
+                  const Icon(
+                    Icons.check_circle_rounded,
+                    size: 16,
+                    color: AppColors.terracotta,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _manageDevicesChip() {
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(16),
+      clipBehavior: Clip.antiAlias,
+      child: Ink(
+        decoration: BoxDecoration(
+          color: const Color(0xFFFFF6EC),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: AppColors.peach, width: 1.2),
+        ),
+        child: InkWell(
+          onTap: _openManager,
+          child: const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.add_circle_outline_rounded,
+                    size: 17, color: AppColors.terracottaDark),
+                SizedBox(width: 6),
                 Text(
-                  device.host,
-                  textDirection: TextDirection.ltr,
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
+                  'إضافة / بحث',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
                     color: AppColors.terracottaDark,
+                    height: 1.2,
                   ),
                 ),
               ],
@@ -486,7 +605,29 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   ],
                 ),
                 const SizedBox(height: 16),
-                const _FieldLabel('عنوان IP البلايستيشن'),
+                const _FieldLabel('الأجهزة المحفوظة'),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final GuardDevice device in _devices)
+                      _deviceChip(device),
+                    _manageDevicesChip(),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'اضغط على جهاز لتبديله، أو «إضافة / بحث» للبحث عن أجهزة جديدة على الشبكة أو تعديل الأسماء والعناوين.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: AppColors.latte,
+                    fontWeight: FontWeight.w500,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                _FieldLabel('عنوان IP — ${_devices[_selectedIndex].label}'),
                 const SizedBox(height: 8),
                 TextField(
                   controller: _controller,
@@ -574,17 +715,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   ),
                 ],
                 const SizedBox(height: 16),
-                const _FieldLabel('أجهزة محفوظة'),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    for (int i = 0; i < kPresetDevices.length; i++) ...[
-                      if (i > 0) const SizedBox(width: 10),
-                      Expanded(child: _deviceButton(kPresetDevices[i])),
-                    ],
-                  ],
-                ),
-                const SizedBox(height: 14),
                 FilledButton.icon(
                   onPressed: _save,
                   icon: const Icon(Icons.refresh_rounded),
@@ -625,7 +755,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             : AppColors.espresso,
                       ),
                       const Divider(height: 1, color: AppColors.border),
-                      const _InfoRow(label: 'إصدار التطبيق', value: 'v1.0.1'),
+                      const _InfoRow(
+                        label: 'إصدار التطبيق',
+                        value: 'v$kAppVersion',
+                      ),
                     ],
                   ),
                 ),

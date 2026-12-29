@@ -22,7 +22,7 @@ from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 GAME_TITLE_ID = "CUSA00001"
 DEFAULT_PORT = 34288
 EXPIRING_SECONDS = 2.5

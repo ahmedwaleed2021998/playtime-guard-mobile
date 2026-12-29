@@ -5,10 +5,13 @@ import 'package:flutter/material.dart';
 
 import '../api.dart';
 import '../devices.dart';
+import '../discovery.dart';
 import '../format.dart';
 import '../pricing.dart';
 import '../storage.dart';
 import '../theme.dart';
+import '../version.dart';
+import '../widgets/device_sheets.dart';
 import '../widgets/sheets.dart';
 
 class HomePage extends StatefulWidget {
@@ -25,6 +28,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   late String _host;
   late GuardApi _api;
   String _pin = kDefaultGuardPin;
+  List<GuardDevice> _devices = <GuardDevice>[];
 
   GuardStatus? _status;
   int _shownRemaining = 0;
@@ -46,6 +50,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _host = GuardApi.normalizeHost(widget.initialHost);
     _api = GuardApi(_host, pin: _pin);
     _loadPin();
+    _loadDevices();
 
     final GuardStatus? initial = widget.initialStatus;
     if (initial != null) {
@@ -102,6 +107,110 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (!mounted) return;
     _pin = pin;
     _api.pin = pin;
+  }
+
+  Future<void> _loadDevices() async {
+    List<GuardDevice> devices;
+    try {
+      devices = await loadDevices();
+    } catch (_) {
+      devices = List<GuardDevice>.of(kDefaultDevices);
+    }
+    if (!mounted) return;
+    if (!devices.any((GuardDevice d) => d.host == _host)) {
+      // Never lose the connected host: keep it as a device of its own.
+      devices = <GuardDevice>[
+        ...devices,
+        GuardDevice(
+          id: newDeviceId(devices),
+          label: nextDeviceLabel(devices),
+          host: _host,
+        ),
+      ];
+      try {
+        await saveDevices(devices);
+      } catch (_) {
+        // The in-memory list still works for this session.
+      }
+      if (!mounted) return;
+    }
+    setState(() => _devices = devices);
+  }
+
+  Future<void> _onDevicesChanged(
+    List<GuardDevice> devices,
+    String selectedHost,
+  ) async {
+    if (devices.isEmpty) return;
+    final List<GuardDevice> copy = List<GuardDevice>.of(devices);
+    try {
+      await saveDevices(copy);
+    } catch (_) {
+      // The updated list still works for this session.
+    }
+    if (!mounted) return;
+    setState(() => _devices = copy);
+    final String host = GuardApi.normalizeHost(selectedHost);
+    if (host != _host) {
+      await _applyHost(host);
+    } else {
+      await _refresh();
+    }
+  }
+
+  Future<void> _openDeviceManager() async {
+    List<GuardDevice> devices = List<GuardDevice>.of(_devices);
+    if (devices.isEmpty) {
+      devices = <GuardDevice>[
+        GuardDevice(
+          id: newDeviceId(devices),
+          label: nextDeviceLabel(devices),
+          host: _host,
+        ),
+      ];
+    }
+    await showDeviceManagerSheet(
+      context,
+      devices: devices,
+      currentHost: _host,
+      onChanged: (List<GuardDevice> updated, String selectedHost) {
+        unawaited(_onDevicesChanged(updated, selectedHost));
+      },
+    );
+  }
+
+  Future<void> _openDeviceScan() async {
+    final DiscoveredDevice? found = await showDeviceScanSheet(
+      context,
+      devices: _devices,
+    );
+    if (found == null || !mounted) return;
+    await _addOrSelectDiscovered(found);
+  }
+
+  Future<void> _addOrSelectDiscovered(DiscoveredDevice found) async {
+    List<GuardDevice> devices = List<GuardDevice>.of(_devices);
+    int index = devices.indexWhere((GuardDevice d) => d.host == found.host);
+    if (index < 0) {
+      final GuardDevice device = GuardDevice(
+        id: newDeviceId(devices),
+        label: nextDeviceLabel(devices),
+        host: found.host,
+      );
+      devices = <GuardDevice>[...devices, device];
+      try {
+        await saveDevices(devices);
+      } catch (_) {
+        // The device still works for this session even if saving fails.
+      }
+      if (!mounted) return;
+      setState(() => _devices = devices);
+      index = devices.length - 1;
+    }
+    final GuardDevice device = devices[index];
+    await _applyHost(device.host);
+    if (!mounted) return;
+    _showSnack('تم اختيار ${device.label}', icon: Icons.check_circle_rounded);
   }
 
   Future<void> _refresh({bool silent = false}) async {
@@ -282,6 +391,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => SettingsSheet(
+        devices: _devices,
         currentHost: _host,
         currentPin: _pin,
         connected: _connectionError == null && _status != null,
@@ -296,14 +406,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _applySettings(SettingsResult result) async {
     final String host = GuardApi.normalizeHost(result.host);
     final String pin = result.pin.trim();
+    final List<GuardDevice> devices = List<GuardDevice>.of(result.devices);
     try {
       await saveGuardPin(pin);
     } catch (_) {
       // The PIN still applies for this session even if saving fails.
     }
+    if (devices.isNotEmpty) {
+      try {
+        await saveDevices(devices);
+      } catch (_) {
+        // The device list still applies for this session.
+      }
+    }
     if (!mounted) return;
     _pin = pin;
     _api.pin = pin;
+    if (devices.isNotEmpty) {
+      setState(() => _devices = devices);
+    }
     if (host == _host) {
       await _refresh();
       return;
@@ -536,7 +657,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Widget _buildErrorView() {
     final List<GuardDevice> alternatives =
-        kPresetDevices.where((GuardDevice d) => d.host != _host).toList();
+        _devices.where((GuardDevice d) => d.host != _host).toList();
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(22),
@@ -629,7 +750,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         'تأكد أن خدمة Playtime Guard تعمل على البلايستيشن.',
                       ),
                       _ErrorTip(
-                        'إذا تغيّر عنوان IP، اضغط «تغيير عنوان IP» وأدخل العنوان الجديد.',
+                        'إذا تغيّر عنوان IP، اضغط «تغيير عنوان IP» أو ابحث عن الأجهزة على الشبكة.',
                       ),
                     ],
                   ),
@@ -661,6 +782,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     label: const Text('تغيير عنوان IP'),
                   ),
                 ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: _openDeviceScan,
+                    icon: const Icon(Icons.wifi_finding_rounded),
+                    label: const Text('البحث عن أجهزة على الشبكة'),
+                  ),
+                ),
                 if (alternatives.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   Row(
@@ -681,12 +811,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ],
                   ),
                   const SizedBox(height: 12),
-                  Row(
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 10,
+                    runSpacing: 10,
                     children: [
-                      for (int i = 0; i < alternatives.length; i++) ...[
-                        if (i > 0) const SizedBox(width: 10),
-                        Expanded(child: _buildDevicePill(alternatives[i])),
-                      ],
+                      for (final GuardDevice device in alternatives)
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 132,
+                            maxWidth: 180,
+                          ),
+                          child: _buildDevicePill(device),
+                        ),
                     ],
                   ),
                 ],
@@ -699,13 +836,67 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildDeviceSwitcher() {
-    return Row(
-      children: [
-        for (int i = 0; i < kPresetDevices.length; i++) ...[
-          if (i > 0) const SizedBox(width: 10),
-          Expanded(child: _buildDevicePill(kPresetDevices[i])),
+    final List<GuardDevice> devices = _devices.isNotEmpty
+        ? _devices
+        : <GuardDevice>[
+            GuardDevice(id: 'current', label: 'الجهاز الحالي', host: _host),
+          ];
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      clipBehavior: Clip.none,
+      child: Row(
+        children: [
+          for (final GuardDevice device in devices) ...[
+            ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 152, maxWidth: 196),
+              child: _buildDevicePill(device),
+            ),
+            const SizedBox(width: 10),
+          ],
+          _buildAddDevicePill(),
         ],
-      ],
+      ),
+    );
+  }
+
+  Widget _buildAddDevicePill() {
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
+      child: Ink(
+        decoration: BoxDecoration(
+          color: const Color(0xFFFFF3E5),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: AppColors.peach, width: 1.2),
+        ),
+        child: InkWell(
+          onTap: _openDeviceManager,
+          child: const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 13, vertical: 12),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.add_circle_rounded,
+                  size: 22,
+                  color: AppColors.terracottaDark,
+                ),
+                SizedBox(width: 6),
+                Text(
+                  'إضافة جهاز',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.terracottaDark,
+                    height: 1.2,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -1564,7 +1755,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return Column(
       children: [
         Text(
-          'Playtime Guard Mobile v1.0.1  •  خدمة PS4 v${status.version}',
+          'Playtime Guard Mobile v$kAppVersion  •  خدمة PS4 v${status.version}',
           textAlign: TextAlign.center,
           style: const TextStyle(
             fontSize: 12,

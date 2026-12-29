@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../api.dart';
 import '../devices.dart';
 import '../format.dart';
+import '../pricing.dart';
 import '../storage.dart';
 import '../theme.dart';
 import '../widgets/sheets.dart';
@@ -23,6 +24,7 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   late String _host;
   late GuardApi _api;
+  String _pin = kDefaultGuardPin;
 
   GuardStatus? _status;
   int _shownRemaining = 0;
@@ -42,7 +44,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _host = GuardApi.normalizeHost(widget.initialHost);
-    _api = GuardApi(_host);
+    _api = GuardApi(_host, pin: _pin);
+    _loadPin();
 
     final GuardStatus? initial = widget.initialStatus;
     if (initial != null) {
@@ -88,6 +91,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // ---------------------------------------------------------------------------
   // Networking & state
   // ---------------------------------------------------------------------------
+
+  Future<void> _loadPin() async {
+    String pin;
+    try {
+      pin = await loadGuardPin();
+    } catch (_) {
+      pin = kDefaultGuardPin;
+    }
+    if (!mounted) return;
+    _pin = pin;
+    _api.pin = pin;
+  }
 
   Future<void> _refresh({bool silent = false}) async {
     if (_fetchInFlight) return;
@@ -262,17 +277,37 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _openSettings() async {
-    final String? host = await showModalBottomSheet<String>(
+    final SettingsResult? result = await showModalBottomSheet<SettingsResult>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => SettingsSheet(
         currentHost: _host,
+        currentPin: _pin,
         connected: _connectionError == null && _status != null,
         serverVersion: _status?.version,
+        parentalEnabled: _status?.parentalEnabled ?? false,
       ),
     );
-    if (host == null || !mounted) return;
+    if (result == null || !mounted) return;
+    await _applySettings(result);
+  }
+
+  Future<void> _applySettings(SettingsResult result) async {
+    final String host = GuardApi.normalizeHost(result.host);
+    final String pin = result.pin.trim();
+    try {
+      await saveGuardPin(pin);
+    } catch (_) {
+      // The PIN still applies for this session even if saving fails.
+    }
+    if (!mounted) return;
+    _pin = pin;
+    _api.pin = pin;
+    if (host == _host) {
+      await _refresh();
+      return;
+    }
     await _applyHost(host);
   }
 
@@ -296,7 +331,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _api.dispose();
     setState(() {
       _host = host;
-      _api = GuardApi(host);
+      _api = GuardApi(host, pin: _pin);
       _status = null;
       _shownRemaining = 0;
       _connectionError = null;
@@ -1018,8 +1053,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             const SizedBox(height: 2),
                             Text(
                               active
-                                  ? 'من أصل ${formatCompactMinutes((s.limitSeconds / 60).round())}'
+                                  ? 'من أصل ${formatCompactMinutes((s.limitSeconds / 60).round())} • ${formatEgp(egpForSeconds(s.limitSeconds))}'
                                   : 'جاهز للبدء',
+                              textAlign: TextAlign.center,
                               style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w500,
@@ -1132,74 +1168,151 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildUsageCard(GuardStatus status) {
+    final bool showDaily = status.scope == 'daily' && status.hasActiveTimer;
     return WarmCard(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-      child: Row(
+      child: Column(
         children: [
+          Row(
+            children: [
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  color: AppColors.honeySoft.withValues(alpha: 0.6),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: const Icon(
+                  Icons.local_fire_department_rounded,
+                  color: AppColors.terracottaDark,
+                  size: 26,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'وقت اللعب المستخدم اليوم',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.cocoa,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      formatArabicSeconds(status.usedTodaySeconds),
+                      style: const TextStyle(
+                        fontSize: 19,
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.espresso,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(width: 1, height: 44, color: AppColors.border),
+              const SizedBox(width: 12),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'الإجمالي اليوم',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.cocoa,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    formatEgp(egpForSeconds(status.usedTodaySeconds)),
+                    style: const TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.terracottaDark,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
           Container(
-            width: 46,
-            height: 46,
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             decoration: BoxDecoration(
-              color: AppColors.honeySoft.withValues(alpha: 0.6),
-              borderRadius: BorderRadius.circular(16),
+              color: const Color(0xFFFFF6EC),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: AppColors.border),
             ),
-            child: const Icon(
-              Icons.local_fire_department_rounded,
-              color: AppColors.terracottaDark,
-              size: 26,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 6,
               children: [
-                const Text(
-                  'وقت اللعب المستخدم اليوم',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.cocoa,
-                  ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.payments_outlined,
+                      size: 17,
+                      color: AppColors.terracottaDark,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      'سعر الساعة: ${formatEgp(kHourlyRateEgp)}',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.cocoa,
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  formatArabicSeconds(status.usedTodaySeconds),
-                  style: const TextStyle(
-                    fontSize: 19,
-                    fontWeight: FontWeight.w800,
-                    color: AppColors.espresso,
+                if (showDaily)
+                  Text(
+                    'رصيد اليوم: ${formatArabicSeconds(status.dailyRemainingSeconds)}',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.terracottaDark,
+                    ),
                   ),
-                ),
+                if (status.parentalEnabled)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _pin.isEmpty
+                            ? Icons.lock_open_rounded
+                            : Icons.lock_rounded,
+                        size: 15,
+                        color: _pin.isEmpty
+                            ? AppColors.danger
+                            : AppColors.olive,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        _pin.isEmpty
+                            ? 'أضف الرقم السري من الإعدادات'
+                            : 'الرقم السري مفعّل',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: _pin.isEmpty
+                              ? AppColors.danger
+                              : AppColors.olive,
+                        ),
+                      ),
+                    ],
+                  ),
               ],
             ),
           ),
-          if (status.scope == 'daily' && status.hasActiveTimer) ...[
-            Container(width: 1, height: 42, color: AppColors.border),
-            const SizedBox(width: 12),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'رصيد اليوم',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.cocoa,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  formatArabicSeconds(status.dailyRemainingSeconds),
-                  style: const TextStyle(
-                    fontSize: 19,
-                    fontWeight: FontWeight.w800,
-                    color: AppColors.terracottaDark,
-                  ),
-                ),
-              ],
-            ),
-          ],
         ],
       ),
     );
@@ -1283,7 +1396,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             child: InkWell(
               onTap: enabled ? () => _startTimer(minutes) : null,
               child: SizedBox(
-                height: 98,
+                height: 110,
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
@@ -1307,6 +1420,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         height: 1.3,
                       ),
                     ),
+                    const SizedBox(height: 1),
+                    Text(
+                      formatEgp(egpForMinutes(minutes)),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.terracottaDark,
+                        height: 1.3,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -1325,7 +1448,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _buildSectionTitle(
           'تمديد الوقت',
           status.hasActiveTimer
-              ? 'أضف وقتاً إضافياً للمؤقت الحالي'
+              ? 'سعر الساعة ${formatEgp(kHourlyRateEgp)}'
               : 'متاح عند وجود مؤقت نشط',
         ),
         const SizedBox(height: 12),

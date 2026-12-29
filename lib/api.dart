@@ -127,9 +127,13 @@ class GuardApiException implements Exception {
 /// closes it after a single response, and a shared keep-alive client made the
 /// app hang on abandoned sockets after timeouts or flaky Wi-Fi blips.
 class GuardApi {
-  GuardApi(this.host);
+  GuardApi(this.host, {this.pin = ''});
 
   final String host;
+
+  /// Parental-control PIN sent with protected actions. Empty means "do not
+  /// send a PIN". Ignored by the PS4 service while the parental lock is off.
+  String pin;
 
   static const Duration _statusTimeout = Duration(seconds: 3);
   static const Duration _actionTimeout = Duration(seconds: 8);
@@ -159,6 +163,12 @@ class GuardApi {
         !host.startsWith('.') &&
         !host.endsWith('.') &&
         !host.contains('..');
+  }
+
+  /// The PS4 service accepts a 4 to 8 digit PIN. An empty value is allowed
+  /// and simply means no PIN is sent.
+  static bool isValidPin(String pin) {
+    return pin.isEmpty || RegExp(r'^\d{4,8}$').hasMatch(pin);
   }
 
   Uri _uri(String path) => Uri(
@@ -244,16 +254,24 @@ class GuardApi {
 
   Future<GuardStatus> cancel() => _post('/api/cancel');
 
-  Future<GuardStatus> testNotify() => _post('/api/test-notify');
+  Future<GuardStatus> testNotify() => _post('/api/test-notify', null, false);
 
-  Future<GuardStatus> _post(String path, [Map<String, dynamic>? body]) async {
+  Future<GuardStatus> _post(
+    String path, [
+    Map<String, dynamic>? body,
+    bool includePin = true,
+  ]) async {
+    final Map<String, dynamic> payload = <String, dynamic>{...?body};
+    if (includePin && pin.isNotEmpty) {
+      payload['pin'] = pin;
+    }
     try {
       // Actions are sent exactly once: retrying could double-extend a timer
       // or toggle pause twice.
       final http.Response response = await _send(
         'POST',
         path,
-        body: body,
+        body: payload,
         timeout: _actionTimeout,
       );
       return _decode(response);
@@ -304,8 +322,14 @@ String translateServerError(String? serverError, int statusCode) {
     case 'Shutdown is already in progress.':
       return 'جاري إنهاء الوقت بالفعل على البلايستيشن.';
     case 'Incorrect Parental PIN.':
+      return 'الرقم السري للمراقبة الأبوية غير صحيح. راجع الرقم السري من الإعدادات.';
     case 'Parental PIN required.':
-      return 'الرقم السري للمراقبة الأبوية مفعّل على PS4، وهذا التطبيق لا يدعم إدخاله بعد.';
+      return 'هذه العملية تحتاج الرقم السري للمراقبة الأبوية. اكتبه من الإعدادات.';
+    case 'PIN must be 4 to 8 digits.':
+      return 'الرقم السري يجب أن يكون من 4 إلى 8 أرقام.';
+    case 'Current PIN required.':
+    case 'Incorrect current PIN.':
+      return 'الرقم السري الحالي غير صحيح. راجعه من الإعدادات.';
     case 'Limit must be between 1 and 720 minutes.':
       return 'المدة يجب أن تكون بين دقيقة و720 دقيقة (12 ساعة).';
     case 'Extension must be between 1 and 240 minutes.':

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../api.dart';
 import '../devices.dart';
 import '../format.dart';
+import '../pricing.dart';
 import '../theme.dart';
 
 /// Result returned by the custom-duration bottom sheet.
@@ -39,6 +40,12 @@ class _CustomTimerSheetState extends State<CustomTimerSheet> {
   void dispose() {
     _controller.dispose();
     super.dispose();
+  }
+
+  int? get _enteredMinutes {
+    final int? minutes = int.tryParse(_controller.text.trim());
+    if (minutes == null || minutes < 1 || minutes > 720) return null;
+    return minutes;
   }
 
   void _submit() {
@@ -107,7 +114,7 @@ class _CustomTimerSheetState extends State<CustomTimerSheet> {
                   textAlign: TextAlign.center,
                   inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                   onChanged: (_) {
-                    if (_error != null) setState(() => _error = null);
+                    setState(() => _error = null);
                   },
                   onSubmitted: (_) => _submit(),
                   style: const TextStyle(
@@ -128,6 +135,8 @@ class _CustomTimerSheetState extends State<CustomTimerSheet> {
                   runSpacing: 8,
                   children: _quickMinutes.map(_buildQuickChip).toList(),
                 ),
+                const SizedBox(height: 14),
+                _buildPricePreview(),
                 const SizedBox(height: 20),
                 const _FieldLabel('طريقة العدّ'),
                 const SizedBox(height: 8),
@@ -211,6 +220,64 @@ class _CustomTimerSheetState extends State<CustomTimerSheet> {
     );
   }
 
+  Widget _buildPricePreview() {
+    final int? minutes = _enteredMinutes;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          begin: Alignment.topRight,
+          end: Alignment.bottomLeft,
+          colors: [Color(0xFFFFF6EC), Color(0xFFFFE7CF)],
+        ),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.peach),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.payments_outlined,
+            size: 20,
+            color: AppColors.terracottaDark,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'التكلفة التقديرية',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.cocoa,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  'سعر الساعة ${formatEgp(kHourlyRateEgp)}',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.latte,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Text(
+            minutes == null ? '—' : formatEgp(egpForMinutes(minutes)),
+            style: const TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w800,
+              color: AppColors.terracottaDark,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildQuickChip(int minutes) {
     return Material(
       color: Colors.transparent,
@@ -223,16 +290,16 @@ class _CustomTimerSheetState extends State<CustomTimerSheet> {
           });
         },
         child: Ink(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: BoxDecoration(
             color: const Color(0xFFFFF3E5),
             borderRadius: BorderRadius.circular(30),
             border: Border.all(color: AppColors.peach),
           ),
           child: Text(
-            formatCompactMinutes(minutes),
+            '${formatCompactMinutes(minutes)} • ${formatEgp(egpForMinutes(minutes))}',
             style: const TextStyle(
-              fontSize: 13.5,
+              fontSize: 13,
               fontWeight: FontWeight.w700,
               color: AppColors.terracottaDark,
             ),
@@ -243,18 +310,31 @@ class _CustomTimerSheetState extends State<CustomTimerSheet> {
   }
 }
 
-/// Bottom sheet showing the current server address and letting the user edit it.
+/// Values returned by the settings sheet.
+class SettingsResult {
+  const SettingsResult({required this.host, required this.pin});
+
+  final String host;
+  final String pin;
+}
+
+/// Bottom sheet showing the current server address / parental PIN and letting
+/// the user edit them.
 class SettingsSheet extends StatefulWidget {
   const SettingsSheet({
     super.key,
     required this.currentHost,
+    required this.currentPin,
     required this.connected,
     required this.serverVersion,
+    this.parentalEnabled = false,
   });
 
   final String currentHost;
+  final String currentPin;
   final bool connected;
   final String? serverVersion;
+  final bool parentalEnabled;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
@@ -262,29 +342,49 @@ class SettingsSheet extends StatefulWidget {
 
 class _SettingsSheetState extends State<SettingsSheet> {
   late final TextEditingController _controller;
+  late final TextEditingController _pinController;
   String? _error;
+  String? _pinError;
 
   @override
   void initState() {
     super.initState();
     _controller = TextEditingController(text: widget.currentHost);
+    _pinController = TextEditingController(text: widget.currentPin);
   }
 
   @override
   void dispose() {
     _controller.dispose();
+    _pinController.dispose();
     super.dispose();
+  }
+
+  String? _validate(String host, String pin) {
+    final String? hostError = GuardApi.isValidHost(host)
+        ? null
+        : 'عنوان IP غير صحيح. مثال: 192.168.1.15';
+    final String? pinError = GuardApi.isValidPin(pin)
+        ? null
+        : 'الرقم السري يجب أن يكون من 4 إلى 8 أرقام (أو اتركه فارغاً).';
+    setState(() {
+      _error = hostError;
+      _pinError = pinError;
+    });
+    return hostError ?? pinError;
   }
 
   void _save() {
     final String host = GuardApi.normalizeHost(_controller.text);
-    if (!GuardApi.isValidHost(host)) {
-      setState(() {
-        _error = 'عنوان IP غير صحيح. مثال: 192.168.1.15';
-      });
-      return;
-    }
-    Navigator.of(context).pop(host);
+    final String pin = _pinController.text.trim();
+    if (_validate(host, pin) != null) return;
+    Navigator.of(context).pop(SettingsResult(host: host, pin: pin));
+  }
+
+  void _selectDevice(GuardDevice device) {
+    final String pin = _pinController.text.trim();
+    if (_validate(host: device.host, pin: pin) != null) return;
+    Navigator.of(context).pop(SettingsResult(host: device.host, pin: pin));
   }
 
   Widget _deviceButton(GuardDevice device) {
@@ -303,7 +403,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
           ),
         ),
         child: InkWell(
-          onTap: () => Navigator.of(context).pop(device.host),
+          onTap: () => _selectDevice(device),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
             child: Column(
@@ -374,7 +474,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   children: [
                     const Expanded(
                       child: Text(
-                        'إعدادات الاتصال',
+                        'الإعدادات',
                         style: TextStyle(
                           fontSize: 22,
                           fontWeight: FontWeight.w800,
@@ -391,12 +491,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 TextField(
                   controller: _controller,
                   keyboardType: TextInputType.url,
-                  textInputAction: TextInputAction.done,
+                  textInputAction: TextInputAction.next,
                   textDirection: TextDirection.ltr,
                   textAlign: TextAlign.center,
                   autocorrect: false,
                   enableSuggestions: false,
-                  onSubmitted: (_) => _save(),
                   onChanged: (_) {
                     if (_error != null) setState(() => _error = null);
                   },
@@ -416,6 +515,57 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   const SizedBox(height: 10),
                   Text(
                     _error!,
+                    style: const TextStyle(
+                      color: AppColors.danger,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                const _FieldLabel('الرقم السري للمراقبة الأبوية على PS4'),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _pinController,
+                  keyboardType: TextInputType.number,
+                  textInputAction: TextInputAction.done,
+                  textDirection: TextDirection.ltr,
+                  textAlign: TextAlign.center,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  maxLength: 8,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  onSubmitted: (_) => _save(),
+                  onChanged: (_) {
+                    if (_pinError != null) setState(() => _pinError = null);
+                  },
+                  style: const TextStyle(
+                    fontFamily: 'Tajawal',
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.espresso,
+                    letterSpacing: 6,
+                  ),
+                  decoration: const InputDecoration(
+                    hintText: '1122',
+                    counterText: '',
+                    prefixIcon: Icon(Icons.lock_rounded, color: AppColors.terracotta),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'الرقم الافتراضي 1122 ويُرسل تلقائياً مع كل أمر. غيّره فقط إذا غيّرت الرقم السري على البلايستيشن، أو اتركه فارغاً إذا لم تفعّل المراقبة الأبوية.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: AppColors.latte,
+                    fontWeight: FontWeight.w500,
+                    height: 1.45,
+                  ),
+                ),
+                if (_pinError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _pinError!,
                     style: const TextStyle(
                       color: AppColors.danger,
                       fontSize: 13.5,
@@ -465,6 +615,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         value: widget.serverVersion != null
                             ? 'v${widget.serverVersion}'
                             : '—',
+                      ),
+                      const Divider(height: 1, color: AppColors.border),
+                      _InfoRow(
+                        label: 'المراقبة الأبوية على PS4',
+                        value: widget.parentalEnabled ? 'مفعّلة' : 'غير مفعّلة',
+                        valueColor: widget.parentalEnabled
+                            ? AppColors.olive
+                            : AppColors.espresso,
                       ),
                       const Divider(height: 1, color: AppColors.border),
                       const _InfoRow(label: 'إصدار التطبيق', value: 'v1.0.1'),

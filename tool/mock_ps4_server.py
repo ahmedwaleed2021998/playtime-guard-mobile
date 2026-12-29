@@ -33,6 +33,11 @@ def _to_int(value: Any, fallback: int = 0) -> int:
         return fallback
     if isinstance(value, (int, float)):
         return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return fallback
     return fallback
 
 
@@ -42,6 +47,8 @@ class GuardState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.phase = "idle"
+        self.parental_enabled = False
+        self.pin = ""
         self.mode = "in_game"
         self.scope = "session"
         self.limit_seconds = 0
@@ -107,7 +114,7 @@ class GuardState:
             "warnExtra": True,
             "closeGame": True,
             "startWithSystem": False,
-            "parentalEnabled": False,
+            "parentalEnabled": self.parental_enabled,
             "warned5m": self.warned_5m,
             "warned1m": self.warned_1m,
             "warned15s": self.warned_15s,
@@ -122,6 +129,22 @@ class GuardState:
         }
 
     # -- public API ----------------------------------------------------------
+    def configure_pin(self, pin: str | None) -> None:
+        with self.lock:
+            self.pin = pin or ""
+            self.parental_enabled = bool(self.pin)
+
+    def pin_error(self, pin: Any) -> tuple[int, str] | None:
+        """Returns (status, error) when the parental lock rejects [pin]."""
+        with self.lock:
+            if not self.parental_enabled:
+                return None
+            if not isinstance(pin, str) or not pin:
+                return 403, "Parental PIN required."
+            if pin != self.pin:
+                return 403, "Incorrect Parental PIN."
+            return None
+
     def tick(self) -> None:
         with self.lock:
             self._tick_locked()
@@ -279,6 +302,16 @@ class Handler(BaseHTTPRequestHandler):
 
         rc = 404
         err = "Endpoint not found."
+
+        # Same protection rules as the real service: actions require the
+        # parental PIN while it is enabled; /api/test-notify stays open.
+        protected = {"/api/start", "/api/extend", "/api/pause", "/api/cancel"}
+        if path in protected:
+            denied = STATE.pin_error(data.get("pin"))
+            if denied is not None:
+                self._send_error_json(*denied)
+                return
+
         if path == "/api/start":
             rc, err = STATE.start(
                 _to_int(data.get("minutes"), STATE.default_minutes),
@@ -328,7 +361,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Mock Playtime Guard PS4 service")
     parser.add_argument("--host", default="0.0.0.0", help="bind address (default: all interfaces)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port (default: {DEFAULT_PORT})")
+    parser.add_argument(
+        "--pin",
+        default="",
+        help="enable the parental lock with this PIN (e.g. 1122)",
+    )
     args = parser.parse_args()
+    STATE.configure_pin(args.pin)
 
     stop = threading.Event()
     threading.Thread(target=_ticker, args=(stop,), daemon=True).start()
@@ -347,6 +386,10 @@ def main() -> None:
     print("  Playtime Guard - MOCK PS4 service (for testing only)", flush=True)
     print("=" * 58, flush=True)
     print(f"  Listening on port {args.port}", flush=True)
+    if STATE.parental_enabled:
+        print("  Parental PIN lock: ENABLED", flush=True)
+    else:
+        print("  Parental PIN lock: disabled", flush=True)
     for ip in _local_ips():
         print(f"  -> Enter this IP in the phone app: {ip}", flush=True)
     print("  Press Ctrl+C to stop.", flush=True)

@@ -121,16 +121,20 @@ class GuardApiException implements Exception {
 }
 
 /// Minimal async client for the Playtime Guard HTTP API on port 34288.
+///
+/// Every request uses its own short-lived connection that is closed in a
+/// `finally` block. The PS4 service accepts one connection at a time and
+/// closes it after a single response, and a shared keep-alive client made the
+/// app hang on abandoned sockets after timeouts or flaky Wi-Fi blips.
 class GuardApi {
-  GuardApi(String host, {http.Client? client})
-      : host = normalizeHost(host),
-        _client = client ?? http.Client();
+  GuardApi(this.host);
 
   final String host;
-  final http.Client _client;
 
-  static const Duration _statusTimeout = Duration(seconds: 4);
-  static const Duration _actionTimeout = Duration(seconds: 7);
+  static const Duration _statusTimeout = Duration(seconds: 3);
+  static const Duration _actionTimeout = Duration(seconds: 8);
+  static const Duration _retryDelay = Duration(milliseconds: 250);
+  static const int _statusAttempts = 2;
 
   /// Accepts values like `192.168.1.20`, `http://192.168.1.20:34288/` or
   /// `ps4.local` and returns a bare host name.
@@ -164,18 +168,61 @@ class GuardApi {
         path: path,
       );
 
-  Future<GuardStatus> status() async {
+  /// Runs a single HTTP exchange on a brand-new connection.
+  ///
+  /// `client.close()` force-closes the socket, so even when the request times
+  /// out nothing stays pending in the background.
+  Future<http.Response> _send(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    required Duration timeout,
+  }) async {
+    final http.Client client = http.Client();
     try {
-      final http.Response response =
-          await _client.get(_uri('/api/status')).timeout(_statusTimeout);
-      return _decode(response);
-    } on GuardApiException {
-      rethrow;
-    } on TimeoutException {
-      throw GuardApiException.network();
-    } catch (_) {
-      throw GuardApiException.network();
+      final Uri uri = _uri(path);
+      final Future<http.Response> pending;
+      if (method == 'GET') {
+        pending = client.get(uri);
+      } else {
+        pending = client.post(
+          uri,
+          headers: const {'Content-Type': 'application/json'},
+          body: jsonEncode(body ?? const <String, dynamic>{}),
+        );
+      }
+      return await pending.timeout(timeout);
+    } finally {
+      client.close();
     }
+  }
+
+  /// Fetches the dashboard state. Network failures and timeouts are retried
+  /// once on a fresh connection, which hides short Wi-Fi hiccups. HTTP error
+  /// responses from the service are never retried.
+  Future<GuardStatus> status() async {
+    GuardApiException? lastError;
+    for (int attempt = 1; attempt <= _statusAttempts; attempt++) {
+      try {
+        final http.Response response = await _send(
+          'GET',
+          '/api/status',
+          timeout: _statusTimeout,
+        );
+        return _decode(response);
+      } on GuardApiException catch (e) {
+        if (!e.isNetwork) rethrow;
+        lastError = e;
+      } on TimeoutException {
+        lastError = GuardApiException.network();
+      } catch (_) {
+        lastError = GuardApiException.network();
+      }
+      if (attempt < _statusAttempts) {
+        await Future<void>.delayed(_retryDelay);
+      }
+    }
+    throw lastError ?? GuardApiException.network();
   }
 
   Future<GuardStatus> start({
@@ -201,13 +248,14 @@ class GuardApi {
 
   Future<GuardStatus> _post(String path, [Map<String, dynamic>? body]) async {
     try {
-      final http.Response response = await _client
-          .post(
-            _uri(path),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode(body ?? const <String, dynamic>{}),
-          )
-          .timeout(_actionTimeout);
+      // Actions are sent exactly once: retrying could double-extend a timer
+      // or toggle pause twice.
+      final http.Response response = await _send(
+        'POST',
+        path,
+        body: body,
+        timeout: _actionTimeout,
+      );
       return _decode(response);
     } on GuardApiException {
       rethrow;
@@ -241,9 +289,9 @@ class GuardApi {
     );
   }
 
-  void dispose() {
-    _client.close();
-  }
+  /// Kept for callers that dispose an API instance. Each request already
+  /// closes its own connection, so there is nothing to release here.
+  void dispose() {}
 }
 
 /// Maps English error strings from the C service to friendly Arabic text.

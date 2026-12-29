@@ -4,8 +4,11 @@
 The workflow generates the `android/` folder on every CI run (it is not
 committed).  This script then applies the project-specific tweaks:
 
-* AndroidManifest: INTERNET permission, cleartext HTTP allowed (the PS4
-  service speaks plain HTTP on the local network) and the app label.
+* AndroidManifest: INTERNET + network-state permissions, cleartext HTTP
+  allowed (the PS4 service speaks plain HTTP on the local network) and the
+  app label.
+* MainActivity: keeps LAN sockets on Wi-Fi when Android would otherwise send
+  them over mobile data because the Wi-Fi network has no internet access.
 * Launcher icons: replaces the default Flutter icon with our warm gradient
   clock icon for every density.
 * Launch screen: warm cream background instead of plain white.
@@ -45,12 +48,19 @@ def patch_manifest() -> None:
         fail(f"Manifest not found: {MANIFEST}")
     text = MANIFEST.read_text(encoding="utf-8")
 
-    if "android.permission.INTERNET" not in text:
+    permissions = (
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.CHANGE_NETWORK_STATE",
+    )
+    for permission in permissions:
+        if permission in text:
+            continue
         match = re.search(r"<manifest\b[^>]*>", text)
         if not match:
             fail("Could not find <manifest> tag")
-        permission = '\n    <uses-permission android:name="android.permission.INTERNET"/>'
-        text = text[: match.end()] + permission + text[match.end() :]
+        entry = f'\n    <uses-permission android:name="{permission}"/>'
+        text = text[: match.end()] + entry + text[match.end() :]
 
     match = re.search(r"<application\b[^>]*>", text)
     if not match:
@@ -61,6 +71,152 @@ def patch_manifest() -> None:
     text = text[: match.start()] + tag + text[match.end() :]
     MANIFEST.write_text(text, encoding="utf-8")
     print("Patched AndroidManifest.xml (INTERNET + cleartext + label)")
+
+
+MAIN_ACTIVITY_TEMPLATE = '''package __PACKAGE__
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Bundle
+import io.flutter.embedding.android.FlutterActivity
+
+/**
+ * Playtime Guard talks to a PS4 on the local Wi-Fi network.
+ *
+ * When Android decides that the connected Wi-Fi has no internet access it
+ * keeps mobile data as the default network and sends app sockets there, which
+ * makes reaching a private LAN address fail or work only intermittently.
+ * While such a Wi-Fi network exists (and no VPN / Wi-Fi default is active) we
+ * bind this process to it so every socket created by Dart uses Wi-Fi. Normal
+ * Wi-Fi, VPN, Ethernet and mobile-data routing is left untouched.
+ */
+class MainActivity : FlutterActivity() {
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var boundWifi: Network? = null
+    private var isBound = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        connectivityManager = cm
+        if (cm != null) {
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    syncNetworkBinding()
+                }
+
+                override fun onLost(network: Network) {
+                    syncNetworkBinding()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    syncNetworkBinding()
+                }
+            }
+            networkCallback = callback
+            try {
+                cm.registerDefaultNetworkCallback(callback)
+            } catch (_: Throwable) {
+                // Ignore: routing falls back to the system default.
+            }
+            try {
+                cm.registerNetworkCallback(
+                    NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                        .build(),
+                    callback
+                )
+            } catch (_: Throwable) {
+                // Ignore: routing falls back to the system default.
+            }
+        }
+        syncNetworkBinding()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        syncNetworkBinding()
+    }
+
+    override fun onDestroy() {
+        networkCallback?.let { callback ->
+            try {
+                connectivityManager?.unregisterNetworkCallback(callback)
+            } catch (_: Throwable) {
+                // Already unregistered.
+            }
+        }
+        networkCallback = null
+        super.onDestroy()
+    }
+
+    @Synchronized
+    private fun syncNetworkBinding() {
+        val cm = connectivityManager ?: return
+        try {
+            val active = cm.activeNetwork
+            val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+            val onWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            val onVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            val onCellular =
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+            val wifi = if (!onWifi && !onVpn && (active == null || onCellular)) {
+                cm.allNetworks.firstOrNull { network ->
+                    cm.getNetworkCapabilities(network)
+                        ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                }
+            } else {
+                null
+            }
+
+            if (wifi != null) {
+                if (!isBound || boundWifi != wifi) {
+                    if (cm.bindProcessToNetwork(wifi)) {
+                        boundWifi = wifi
+                        isBound = true
+                    }
+                }
+            } else if (isBound) {
+                cm.bindProcessToNetwork(null)
+                boundWifi = null
+                isBound = false
+            }
+        } catch (_: Throwable) {
+            // Routing hints must never crash the app.
+        }
+    }
+}
+'''
+
+
+def install_main_activity() -> None:
+    app_main = ANDROID / "app" / "src" / "main"
+    candidates = sorted(app_main.rglob("MainActivity.kt"))
+    if candidates:
+        target = candidates[0]
+        existing = target.read_text(encoding="utf-8")
+        match = re.search(r"^package\s+([A-Za-z0-9_.]+)", existing, re.MULTILINE)
+        package = match.group(1) if match else "com.playtimeguard.playtime_guard_mobile"
+    else:
+        package = "com.playtimeguard.playtime_guard_mobile"
+        target = (
+            app_main
+            / "kotlin"
+            / "com"
+            / "playtimeguard"
+            / "playtime_guard_mobile"
+            / "MainActivity.kt"
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        MAIN_ACTIVITY_TEMPLATE.replace("__PACKAGE__", package),
+        encoding="utf-8",
+    )
+    print(f"Installed MainActivity with Wi-Fi LAN binding ({package})")
 
 
 def install_icons() -> None:
@@ -107,6 +263,7 @@ def main() -> None:
     if not ANDROID.is_dir():
         fail("android/ folder not found - run `flutter create` first")
     patch_manifest()
+    install_main_activity()
     install_icons()
     patch_launch_screen()
     print("Android scaffold is ready for Playtime Guard.")

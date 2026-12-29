@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../api.dart';
+import '../devices.dart';
 import '../storage.dart';
 import '../theme.dart';
 
@@ -21,6 +22,7 @@ class _SetupPageState extends State<SetupPage> {
   bool _failed = false;
   String _error = '';
   String? _lastTriedHost;
+  String? _connectingHost;
 
   @override
   void initState() {
@@ -42,10 +44,13 @@ class _SetupPageState extends State<SetupPage> {
     super.dispose();
   }
 
-  Future<void> _connect() async {
+  Future<void> _connect({String? hostOverride}) async {
     if (_connecting) return;
     FocusScope.of(context).unfocus();
 
+    if (hostOverride != null) {
+      _ipController.text = hostOverride;
+    }
     final String host = GuardApi.normalizeHost(_ipController.text);
     if (!GuardApi.isValidHost(host)) {
       setState(() {
@@ -57,6 +62,7 @@ class _SetupPageState extends State<SetupPage> {
 
     setState(() {
       _connecting = true;
+      _connectingHost = host;
       _error = '';
       _failed = false;
       _lastTriedHost = host;
@@ -65,15 +71,30 @@ class _SetupPageState extends State<SetupPage> {
     final GuardApi api = GuardApi(host);
     try {
       final GuardStatus status = await api.status();
-      await saveHost(host);
+      try {
+        await saveHost(host);
+      } catch (_) {
+        // Proceed even if persisting the address fails.
+      }
       if (!mounted) return;
       widget.onConnected(host, status);
     } on GuardApiException catch (e) {
       if (!mounted) return;
       setState(() {
         _connecting = false;
+        _connectingHost = null;
         _failed = true;
         _error = e.message;
+      });
+    } catch (_) {
+      // Never leave the button stuck on "connecting" because of an
+      // unexpected error.
+      if (!mounted) return;
+      setState(() {
+        _connecting = false;
+        _connectingHost = null;
+        _failed = true;
+        _error = GuardApiException.network().message;
       });
     } finally {
       api.dispose();
@@ -83,7 +104,11 @@ class _SetupPageState extends State<SetupPage> {
   Future<void> _continueOffline() async {
     final String host = _lastTriedHost ?? GuardApi.normalizeHost(_ipController.text);
     if (!GuardApi.isValidHost(host)) return;
-    await saveHost(host);
+    try {
+      await saveHost(host);
+    } catch (_) {
+      // Ignore storage errors; the home screen can still retry the host.
+    }
     if (!mounted) return;
     widget.onConnected(host, null);
   }
@@ -220,7 +245,7 @@ class _SetupPageState extends State<SetupPage> {
                     ),
                     SizedBox(height: 2),
                     Text(
-                      'أدخل عنوان IP الخاص بجهاز PS4',
+                      'اختر جهازاً محفوظاً أو أدخل عنوان IP',
                       style: TextStyle(
                         fontSize: 13.5,
                         color: AppColors.cocoa,
@@ -232,7 +257,43 @@ class _SetupPageState extends State<SetupPage> {
               ),
             ],
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 18),
+          const Text(
+            'أجهزة محفوظة — اضغط للاتصال مباشرة',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: AppColors.cocoa,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              for (int i = 0; i < kPresetDevices.length; i++) ...[
+                if (i > 0) const SizedBox(width: 10),
+                Expanded(child: _buildPresetTile(kPresetDevices[i])),
+              ],
+            ],
+          ),
+          const SizedBox(height: 18),
+          const Row(
+            children: [
+              Expanded(child: Divider(color: AppColors.border)),
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: 10),
+                child: Text(
+                  'أو أدخل عنواناً يدوياً',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.latte,
+                  ),
+                ),
+              ),
+              Expanded(child: Divider(color: AppColors.border)),
+            ],
+          ),
+          const SizedBox(height: 14),
           TextField(
             controller: _ipController,
             enabled: !_connecting,
@@ -287,7 +348,7 @@ class _SetupPageState extends State<SetupPage> {
           ],
           const SizedBox(height: 18),
           FilledButton(
-            onPressed: _connecting ? null : _connect,
+            onPressed: _connecting ? null : () => _connect(),
             child: _connecting
                 ? const Row(
                     mainAxisAlignment: MainAxisAlignment.center,
@@ -322,6 +383,90 @@ class _SetupPageState extends State<SetupPage> {
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildPresetTile(GuardDevice device) {
+    final bool busy = _connecting && _connectingHost == device.host;
+    final bool disabled = _connecting;
+    return Opacity(
+      opacity: disabled && !busy ? 0.55 : 1,
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(18),
+        clipBehavior: Clip.antiAlias,
+        child: Ink(
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0xFFFFF7EE), Color(0xFFFFE7CF)],
+            ),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: AppColors.peach, width: 1.2),
+          ),
+          child: InkWell(
+            onTap: disabled ? null : () => _connect(hostOverride: device.host),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Container(
+                        width: 28,
+                        height: 28,
+                        alignment: Alignment.center,
+                        decoration: const BoxDecoration(
+                          gradient: LinearGradient(
+                            colors: [AppColors.terracotta, AppColors.ember],
+                          ),
+                          shape: BoxShape.circle,
+                        ),
+                        child: busy
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.videogame_asset_rounded,
+                                size: 15,
+                                color: Colors.white,
+                              ),
+                      ),
+                      const SizedBox(width: 7),
+                      Text(
+                        device.label,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.espresso,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    device.host,
+                    textDirection: TextDirection.ltr,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.terracottaDark,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

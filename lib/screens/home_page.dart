@@ -4,6 +4,7 @@ import 'dart:ui' show FontFeature;
 import 'package:flutter/material.dart';
 
 import '../api.dart';
+import '../devices.dart';
 import '../format.dart';
 import '../storage.dart';
 import '../theme.dart';
@@ -30,6 +31,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _busy = false;
   bool _fetchInFlight = false;
   int _requestSeq = 0;
+  int _hostSeq = 0;
   bool _offlineNoticeShown = false;
 
   Timer? _pollTimer;
@@ -137,15 +139,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  /// Drops any status request that is still in flight so its older snapshot
+  /// can never overwrite fresher state (e.g. the result of an action).
+  void _invalidateInFlightStatus() {
+    _requestSeq++;
+    _fetchInFlight = false;
+    _refreshing = false;
+  }
+
   Future<void> _runAction({
     required Future<GuardStatus> Function() action,
     required String Function(GuardStatus status) successMessage,
   }) async {
     if (_busy) return;
+    final int hostSeq = _hostSeq;
+    _invalidateInFlightStatus();
     setState(() => _busy = true);
     try {
       final GuardStatus status = await action();
-      if (!mounted) return;
+      // The user may have switched to another device while the request was
+      // running; ignore its result in that case.
+      if (!mounted || hostSeq != _hostSeq) return;
+      _invalidateInFlightStatus();
       setState(() {
         _status = status;
         _shownRemaining = status.remainingSeconds;
@@ -154,13 +169,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       });
       _showSnack(successMessage(status), icon: Icons.check_circle_rounded);
     } on GuardApiException catch (e) {
-      if (!mounted) return;
+      if (!mounted || hostSeq != _hostSeq) return;
+      _invalidateInFlightStatus();
       _showSnack(e.message, icon: Icons.error_outline_rounded, isError: true);
       if (e.isNetwork) {
         setState(() => _connectionError = e.message);
+      } else {
+        // The service answered with an error: our local snapshot may be stale
+        // (for example the timer ended on the PS4). Resync right away.
+        setState(() {});
+        unawaited(_refresh(silent: true));
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted && hostSeq == _hostSeq) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -255,7 +278,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _applyHost(String newHost) async {
     final String host = GuardApi.normalizeHost(newHost);
-    await saveHost(host);
+    try {
+      await saveHost(host);
+    } catch (_) {
+      // Switching still works for this session even if saving fails.
+    }
     if (!mounted) return;
 
     if (host == _host) {
@@ -264,6 +291,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
 
     _requestSeq++;
+    _hostSeq++;
     _fetchInFlight = false;
     _api.dispose();
     setState(() {
@@ -374,7 +402,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Widget _buildBody() {
     final GuardStatus? status = _status;
     if (status == null) {
-      if (_connectionError != null && !_refreshing) return _buildErrorView();
+      // Keep showing the error card (with its own inline spinner) while a
+      // manual retry is running instead of jumping back to the full-screen
+      // loading state.
+      if (_connectionError != null) return _buildErrorView();
       return _buildLoadingView();
     }
 
@@ -387,6 +418,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         padding: const EdgeInsets.fromLTRB(18, 14, 18, 30),
         children: [
           _buildHeader(),
+          const SizedBox(height: 12),
+          _buildDeviceSwitcher(),
           if (_connectionError != null) ...[
             const SizedBox(height: 12),
             _buildOfflineBanner(),
@@ -467,6 +500,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildErrorView() {
+    final List<GuardDevice> alternatives =
+        kPresetDevices.where((GuardDevice d) => d.host != _host).toList();
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(22),
@@ -529,7 +564,42 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-                const SizedBox(height: 20),
+                const SizedBox(height: 16),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFF6EC),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: AppColors.border),
+                  ),
+                  child: const Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'جرّب الخطوات التالية:',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.espresso,
+                        ),
+                      ),
+                      SizedBox(height: 8),
+                      _ErrorTip(
+                        'تأكد أن الهاتف متصل بنفس شبكة الواي فاي التي يتصل بها البلايستيشن.',
+                      ),
+                      _ErrorTip(
+                        'إذا كانت الشبكة بدون إنترنت، أوقف بيانات الموبايل مؤقتاً.',
+                      ),
+                      _ErrorTip(
+                        'تأكد أن خدمة Playtime Guard تعمل على البلايستيشن.',
+                      ),
+                      _ErrorTip(
+                        'إذا تغيّر عنوان IP، اضغط «تغيير عنوان IP» وأدخل العنوان الجديد.',
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 18),
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
@@ -556,6 +626,142 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     label: const Text('تغيير عنوان IP'),
                   ),
                 ),
+                if (alternatives.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      const Expanded(child: Divider(color: AppColors.border)),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        child: Text(
+                          'أو بدّل إلى جهاز آخر',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.latte,
+                          ),
+                        ),
+                      ),
+                      const Expanded(child: Divider(color: AppColors.border)),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      for (int i = 0; i < alternatives.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 10),
+                        Expanded(child: _buildDevicePill(alternatives[i])),
+                      ],
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDeviceSwitcher() {
+    return Row(
+      children: [
+        for (int i = 0; i < kPresetDevices.length; i++) ...[
+          if (i > 0) const SizedBox(width: 10),
+          Expanded(child: _buildDevicePill(kPresetDevices[i])),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildDevicePill(GuardDevice device) {
+    final bool selected = device.host == _host;
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
+      child: Ink(
+        decoration: BoxDecoration(
+          gradient: selected
+              ? const LinearGradient(
+                  begin: Alignment.topRight,
+                  end: Alignment.bottomLeft,
+                  colors: [Color(0xFF9A3412), Color(0xFFC2410C)],
+                )
+              : const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xFFFFFDF9), Color(0xFFFFF0DF)],
+                ),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: selected ? const Color(0x33FFFFFF) : AppColors.border,
+            width: 1.2,
+          ),
+        ),
+        child: InkWell(
+          onTap: () => _applyHost(device.host),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                Container(
+                  width: 30,
+                  height: 30,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: selected
+                        ? Colors.white.withValues(alpha: 0.18)
+                        : const Color(0xFFFFE7CF),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.videogame_asset_rounded,
+                    size: 17,
+                    color: selected ? Colors.white : AppColors.terracottaDark,
+                  ),
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        device.label,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                          height: 1.2,
+                          color: selected ? Colors.white : AppColors.espresso,
+                        ),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        device.host,
+                        textDirection: TextDirection.ltr,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          height: 1.3,
+                          color: selected
+                              ? Colors.white.withValues(alpha: 0.85)
+                              : AppColors.latte,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (selected)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: Icon(
+                      Icons.check_circle_rounded,
+                      color: Colors.white.withValues(alpha: 0.95),
+                      size: 18,
+                    ),
+                  ),
               ],
             ),
           ),
@@ -1235,7 +1441,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return Column(
       children: [
         Text(
-          'Playtime Guard Mobile v1.0.0  •  خدمة PS4 v${status.version}',
+          'Playtime Guard Mobile v1.0.1  •  خدمة PS4 v${status.version}',
           textAlign: TextAlign.center,
           style: const TextStyle(
             fontSize: 12,
@@ -1267,6 +1473,44 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _shortMode(GuardStatus s) {
     if (s.mode == 'session') return 'من الآن';
     return 'أثناء اللعب';
+  }
+}
+
+class _ErrorTip extends StatelessWidget {
+  const _ErrorTip(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Padding(
+            padding: EdgeInsets.only(top: 5),
+            child: Icon(
+              Icons.circle,
+              size: 5,
+              color: AppColors.terracotta,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: const TextStyle(
+                fontSize: 12.8,
+                height: 1.45,
+                fontWeight: FontWeight.w600,
+                color: AppColors.cocoa,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

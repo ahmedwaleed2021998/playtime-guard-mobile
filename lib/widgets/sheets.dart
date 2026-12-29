@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../api.dart';
+import '../devices.dart';
 import '../format.dart';
 import '../theme.dart';
 
@@ -286,6 +287,70 @@ class _SettingsSheetState extends State<SettingsSheet> {
     Navigator.of(context).pop(host);
   }
 
+  Widget _deviceButton(GuardDevice device) {
+    final bool current = device.host == widget.currentHost;
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(16),
+      clipBehavior: Clip.antiAlias,
+      child: Ink(
+        decoration: BoxDecoration(
+          color: current ? const Color(0xFFFFE7CF) : const Color(0xFFFFF6EC),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: current ? AppColors.terracotta : AppColors.border,
+            width: 1.2,
+          ),
+        ),
+        child: InkWell(
+          onTap: () => Navigator.of(context).pop(device.host),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      Icons.videogame_asset_rounded,
+                      size: 16,
+                      color: current
+                          ? AppColors.terracottaDark
+                          : AppColors.cocoa,
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        device.label,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.espresso,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  device.host,
+                  textDirection: TextDirection.ltr,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.terracottaDark,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Padding(
@@ -359,6 +424,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   ),
                 ],
                 const SizedBox(height: 16),
+                const _FieldLabel('أجهزة محفوظة'),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    for (int i = 0; i < kPresetDevices.length; i++) ...[
+                      if (i > 0) const SizedBox(width: 10),
+                      Expanded(child: _deviceButton(kPresetDevices[i])),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 14),
                 FilledButton.icon(
                   onPressed: _save,
                   icon: const Icon(Icons.refresh_rounded),
@@ -391,7 +467,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             : '—',
                       ),
                       const Divider(height: 1, color: AppColors.border),
-                      const _InfoRow(label: 'إصدار التطبيق', value: 'v1.0.0'),
+                      const _InfoRow(label: 'إصدار التطبيق', value: 'v1.0.1'),
                     ],
                   ),
                 ),

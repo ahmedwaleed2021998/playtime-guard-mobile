@@ -1,5 +1,5 @@
-/// Pricing helpers: one hour of play time costs [kHourlyRateEgp] Egyptian
-/// pounds, and the app shows the resulting totals in several places.
+// Pricing helpers: one hour of play time costs [kHourlyRateEgp] Egyptian
+// pounds, and the app shows the resulting totals in several places.
 
 /// Price of one hour of play time in Egyptian pounds.
 const double kHourlyRateEgp = 20;

@@ -383,7 +383,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
 
   void _selectDevice(GuardDevice device) {
     final String pin = _pinController.text.trim();
-    if (_validate(host: device.host, pin: pin) != null) return;
+    if (_validate(device.host, pin) != null) return;
     Navigator.of(context).pop(SettingsResult(host: device.host, pin: pin));
   }
 

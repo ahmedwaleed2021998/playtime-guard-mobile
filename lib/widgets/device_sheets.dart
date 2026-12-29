@@ -213,7 +213,7 @@ class _DeviceScanSheetState extends State<DeviceScanSheet> {
                   shape: BoxShape.circle,
                 ),
                 child: const Icon(
-                  Icons.wifi_finding_rounded,
+                  Icons.wifi_tethering_rounded,
                   size: 30,
                   color: AppColors.terracottaDark,
                 ),
@@ -636,7 +636,7 @@ class _DeviceManagerSheetState extends State<DeviceManagerSheet> {
                 const SizedBox(height: 4),
                 FilledButton.icon(
                   onPressed: _scan,
-                  icon: const Icon(Icons.wifi_finding_rounded),
+                  icon: const Icon(Icons.wifi_tethering_rounded),
                   label: const Text('بحث عن أجهزة على الشبكة'),
                 ),
                 const SizedBox(height: 10),

@@ -67,9 +67,11 @@ String nextDeviceLabel(List<GuardDevice> devices) {
   return 'جهاز ${max + 1}';
 }
 
+int _deviceIdCounter = 0;
+
 /// Generates a device id that is not used in [devices] yet.
 String newDeviceId(List<GuardDevice> devices) {
-  int seed = DateTime.now().microsecondsSinceEpoch;
+  int seed = DateTime.now().microsecondsSinceEpoch + _deviceIdCounter++;
   String id = 'dev-$seed';
   while (devices.any((GuardDevice d) => d.id == id)) {
     seed++;

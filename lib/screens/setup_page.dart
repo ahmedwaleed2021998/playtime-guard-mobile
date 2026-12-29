@@ -295,7 +295,7 @@ class _SetupPageState extends State<SetupPage> {
           const SizedBox(height: 10),
           OutlinedButton.icon(
             onPressed: _connecting ? null : _scan,
-            icon: const Icon(Icons.wifi_finding_rounded),
+            icon: const Icon(Icons.wifi_tethering_rounded),
             label: const Text('بحث عن أجهزة على الشبكة'),
           ),
           const SizedBox(height: 18),

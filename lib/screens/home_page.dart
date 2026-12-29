@@ -787,7 +787,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   width: double.infinity,
                   child: OutlinedButton.icon(
                     onPressed: _openDeviceScan,
-                    icon: const Icon(Icons.wifi_finding_rounded),
+                    icon: const Icon(Icons.wifi_tethering_rounded),
                     label: const Text('البحث عن أجهزة على الشبكة'),
                   ),
                 ),
